@@ -5,6 +5,7 @@ pub mod muscle;
 pub mod muscle_mechanics;
 pub mod skeletal;
 pub mod tissue;
+pub mod anatomy;
 
 pub use fluids::*;
 pub use locomotion::*;
