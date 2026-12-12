@@ -22,6 +22,7 @@ pub struct Rig { pub joints: Vec<Joint> }
 impl Rig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.joints.is_empty() || self.joints.len() > u16::MAX as usize { return Err("invalid joint count"); }
+        if self.joints[0].parent.is_some() || self.joints.iter().skip(1).any(|j| j.parent.is_none()) { return Err("rig must have one root"); }
         for (i, joint) in self.joints.iter().enumerate() {
             if joint.parent.is_some_and(|parent| parent >= i) { return Err("joint parents must precede children"); }
             if !joint.position.iter().all(|v| v.is_finite()) { return Err("non-finite joint position"); }
@@ -58,5 +59,44 @@ pub fn standard_humanoid() -> Rig {
         ("ankle_R", Some(22), [-0.17, -0.82, 0.0]),
         ("foot_R", Some(23), [-0.17, -0.93, 0.035]),
     ];
-    Rig { joints: data.into_iter().map(|(name, parent, position)| Joint { name, parent, position }).collect() }
+    let mut rig = Rig { joints: data.into_iter().map(|(name, parent, position)| Joint { name, parent, position }).collect() };
+    append_digits(&mut rig, 11, 1.0, false, &HAND_L);
+    append_digits(&mut rig, 16, -1.0, false, &HAND_R);
+    append_digits(&mut rig, 20, 1.0, true, &FOOT_L);
+    append_digits(&mut rig, 24, -1.0, true, &FOOT_R);
+    rig.joints.push(Joint { name: "jaw", parent: Some(5), position: [0.0, 0.72, 0.035] });
+    rig
+}
+
+const HAND_L: [&[&str]; 5] = [&["finger_1_1_L", "finger_1_2_L"], &["finger_2_1_L", "finger_2_2_L", "finger_2_3_L"], &["finger_3_1_L", "finger_3_2_L", "finger_3_3_L"], &["finger_4_1_L", "finger_4_2_L", "finger_4_3_L"], &["finger_5_1_L", "finger_5_2_L", "finger_5_3_L"]];
+
+const HAND_R: [&[&str]; 5] = [&["finger_1_1_R", "finger_1_2_R"], &["finger_2_1_R", "finger_2_2_R", "finger_2_3_R"], &["finger_3_1_R", "finger_3_2_R", "finger_3_3_R"], &["finger_4_1_R", "finger_4_2_R", "finger_4_3_R"], &["finger_5_1_R", "finger_5_2_R", "finger_5_3_R"]];
+
+const FOOT_L: [&[&str]; 5] = [&["toe_1_1_L", "toe_1_2_L"], &["toe_2_1_L", "toe_2_2_L", "toe_2_3_L"], &["toe_3_1_L", "toe_3_2_L", "toe_3_3_L"], &["toe_4_1_L", "toe_4_2_L", "toe_4_3_L"], &["toe_5_1_L", "toe_5_2_L", "toe_5_3_L"]];
+
+const FOOT_R: [&[&str]; 5] = [&["toe_1_1_R", "toe_1_2_R"], &["toe_2_1_R", "toe_2_2_R", "toe_2_3_R"], &["toe_3_1_R", "toe_3_2_R", "toe_3_3_R"], &["toe_4_1_R", "toe_4_2_R", "toe_4_3_R"], &["toe_5_1_R", "toe_5_2_R", "toe_5_3_R"]];
+
+fn append_digits(rig: &mut Rig, root: usize, side: f64, foot: bool, names: &[&[&'static str]; 5]) {
+    let origin = rig.joints[root].position;
+    for (digit, chain) in names.iter().enumerate() {
+        let mut parent = root;
+        for (segment, &name) in chain.iter().enumerate() {
+            let d = digit as f64;
+            let s = segment as f64;
+            let position = if foot {
+                [origin[0] + side * (d - 2.0) * 0.021, origin[1] - 0.012, origin[2] + 0.055 + s * (0.025 - d * 0.002)]
+            } else {
+                [origin[0] + side * (if digit == 0 { 0.012 + s * 0.025 } else { 0.035 + s * (0.030 - (d - 2.0).abs() * 0.004) }), origin[1] - if digit == 0 { 0.025 + s * 0.016 } else { 0.0 }, origin[2] + (d - 2.0) * 0.021]
+            };
+            let index = rig.joints.len();
+            rig.joints.push(Joint { name, parent: Some(parent), position });
+            parent = index;
+        }
+    }
+}
+
+impl Rig {
+    pub fn joint_index(&self, name: &str) -> Option<usize> {
+        self.joints.iter().position(|joint| joint.name == name)
+    }
 }

@@ -86,20 +86,6 @@ fn f32_values(values: impl IntoIterator<Item = f64>) -> Result<Vec<u8>, &'static
     Ok(bytes)
 }
 
-fn quaternions(axis: [f64; 3], degrees: &[f64]) -> Result<Vec<u8>, &'static str> {
-    let norm = axis.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if !norm.is_finite() || norm <= f64::EPSILON {
-        return Err("invalid animation axis");
-    }
-    let mut values = Vec::with_capacity(degrees.len() * 4);
-    for angle in degrees {
-        let half = angle.to_radians() * 0.5;
-        let s = half.sin() / norm;
-        values.extend([axis[0] * s, axis[1] * s, axis[2] * s, half.cos()]);
-    }
-    f32_values(values)
-}
-
 pub fn encode_glb(
     rig: &Rig,
     meshes: &[SkinnedMesh],
@@ -200,36 +186,43 @@ pub fn encode_glb(
         }
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
+        let mut targets = std::collections::BTreeSet::new();
+        let mut sample_times = vec![0.0, clip.duration];
         for track in &clip.tracks {
-            if track.joint >= rig.joints.len() || track.keys.is_empty() {
-                return Err("invalid animation target");
+            if track.joint >= rig.joints.len() || track.keys.is_empty()
+                || track.axis.iter().any(|v| !v.is_finite())
+                || track.axis.iter().map(|v| v*v).sum::<f64>() <= f64::EPSILON
+                || track.keys.iter().any(|k| !k.time.is_finite() || k.time<0.0 || k.time>clip.duration || !k.angle_degrees.is_finite())
+                || track.keys.windows(2).any(|p| p[0].time>=p[1].time) {
+                return Err("invalid animation track");
             }
-            if track.keys.iter().any(|key| !key.time.is_finite()
-                || key.time < 0.0 || key.time > clip.duration
-                || !key.angle_degrees.is_finite())
-                || track.keys.windows(2).any(|pair| pair[0].time >= pair[1].time)
-            {
-                return Err("invalid animation keyframes");
+            targets.insert(track.joint);
+            sample_times.extend(track.keys.iter().map(|k| k.time));
+        }
+        if targets.is_empty() { continue; }
+        let count = (clip.duration*60.0).ceil().clamp(1.0,36000.0) as usize;
+        sample_times.extend((1..count).map(|i| clip.duration*i as f64/count as f64));
+        sample_times.sort_by(f64::total_cmp);
+        sample_times.dedup_by(|a,b| (*a as f32)==(*b as f32));
+        let times = f32_values(sample_times.iter().copied())?;
+        let times_accessor = binary.accessor(&times,5126,"SCALAR",sample_times.len(),None,None);
+        let poses: Vec<_> = sample_times.iter().map(|&t| clip.sample_at(rig,t,false)).collect();
+        for joint in targets {
+            let mut values = Vec::with_capacity(poses.len()*4);
+            let mut previous: Option<[f64;4]> = None;
+            for pose in &poses {
+                let mut q = pose.local_rotations[joint];
+                if previous.is_some_and(|p| p.iter().zip(q.iter()).map(|(a,b)| a*b).sum::<f64>()<0.0) {
+                    q=q.map(|v|-v);
+                }
+                values.extend(q);
+                previous=Some(q);
             }
-            let times = f32_values(track.keys.iter().map(|key| key.time))?;
-            let times_accessor = binary.accessor(
-                &times, 5126, "SCALAR", track.keys.len(), None, None
-            );
-            let rotations = quaternions(
-                track.axis,
-                &track.keys.iter().map(|key| key.angle_degrees).collect::<Vec<_>>(),
-            )?;
-            let rotations_accessor = binary.accessor(
-                &rotations, 5126, "VEC4", track.keys.len(), None, None
-            );
-            let sampler_index = samplers.len();
-            samplers.push(format!(
-                "{{\"input\":{times_accessor},\"output\":{rotations_accessor},\"interpolation\":\"LINEAR\"}}"
-            ));
-            channels.push(format!(
-                "{{\"sampler\":{sampler_index},\"target\":{{\"node\":{},\"path\":\"rotation\"}}}}",
-                track.joint
-            ));
+            let rotations=f32_values(values)?;
+            let rotations_accessor=binary.accessor(&rotations,5126,"VEC4",poses.len(),None,None);
+            let sampler_index=samplers.len();
+            samplers.push(format!("{{\"input\":{times_accessor},\"output\":{rotations_accessor},\"interpolation\":\"LINEAR\"}}"));
+            channels.push(format!("{{\"sampler\":{sampler_index},\"target\":{{\"node\":{joint},\"path\":\"rotation\"}}}}"));
         }
         animation_entries.push(format!(
             "{{\"name\":{},\"samplers\":{},\"channels\":{}}}",

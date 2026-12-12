@@ -1,4 +1,5 @@
 use super::animation::Pose;
+use super::constraints::{constrain_pose, multiply, normalize};
 use super::rig::{AnatomyMesh, Rig};
 
 #[derive(Clone, Copy, Debug)]
@@ -19,15 +20,6 @@ fn subtract(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn multiply(q: [f64; 4], p: [f64; 4]) -> [f64; 4] {
-    [
-        q[3] * p[0] + q[0] * p[3] + q[1] * p[2] - q[2] * p[1],
-        q[3] * p[1] - q[0] * p[2] + q[1] * p[3] + q[2] * p[0],
-        q[3] * p[2] + q[0] * p[1] - q[1] * p[0] + q[2] * p[3],
-        q[3] * p[3] - q[0] * p[0] - q[1] * p[1] - q[2] * p[2],
-    ]
 }
 
 fn rotate(q: [f64; 4], p: [f64; 3]) -> [f64; 3] {
@@ -69,8 +61,8 @@ impl SkinnedMesh {
             if (sum - 1.0).abs() > 1e-6 {
                 return Err("weights must sum to one");
             }
-            for (&joint, &weight) in influence.joints.iter().zip(influence.weights.iter()) {
-                if weight > 0.0 && joint as usize >= rig.joints.len() {
+            for &joint in &influence.joints {
+                if joint as usize >= rig.joints.len() {
                     return Err("joint index outside rig");
                 }
             }
@@ -83,15 +75,17 @@ impl SkinnedMesh {
         if pose.local_rotations.len() != rig.joints.len() {
             return Err("pose joint count mismatch");
         }
+        let mut rotations = pose.local_rotations.clone();
+        constrain_pose(rig, &mut rotations)?;
         let mut global_rotation = vec![[0.0, 0.0, 0.0, 1.0]; rig.joints.len()];
         let mut global_position = vec![[0.0; 3]; rig.joints.len()];
         for (i, joint) in rig.joints.iter().enumerate() {
-            let q = pose.local_rotations[i];
+            let q = rotations[i];
             if q.iter().any(|v| !v.is_finite()) {
                 return Err("non-finite rotation");
             }
             if let Some(parent) = joint.parent {
-                global_rotation[i] = multiply(global_rotation[parent], q);
+                global_rotation[i] = normalize(multiply(global_rotation[parent], q)).ok_or("invalid global rotation")?;
                 let local_offset = subtract(joint.position, rig.joints[parent].position);
                 global_position[i] = add(
                     global_position[parent],
@@ -105,23 +99,30 @@ impl SkinnedMesh {
         let mut result = self.mesh.clone();
         for (i, vertex) in result.positions.iter_mut().enumerate() {
             let rest = self.mesh.positions[i];
-            let mut posed = [0.0; 3];
-            for (&joint, &weight) in self.influences[i]
-                .joints
-                .iter()
-                .zip(self.influences[i].weights.iter())
-            {
+            let mut real = [0.0; 4];
+            let mut dual = [0.0; 4];
+            let mut reference = None;
+            for (&joint, &weight) in self.influences[i].joints.iter().zip(self.influences[i].weights.iter()) {
                 if weight == 0.0 { continue; }
                 let j = joint as usize;
-                let transformed = add(
-                    global_position[j],
-                    rotate(global_rotation[j], subtract(rest, rig.joints[j].position)),
-                );
-                for k in 0..3 {
-                    posed[k] += weight * transformed[k];
+                let q = global_rotation[j];
+                let t = subtract(global_position[j], rotate(q, rig.joints[j].position));
+                let d = multiply([t[0], t[1], t[2], 0.0], q);
+                let r = reference.get_or_insert(q);
+                let sign = if q.iter().zip(r.iter()).map(|(a,b)| a*b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+                for k in 0..4 {
+                    real[k] += sign * weight * q[k];
+                    dual[k] += 0.5 * sign * weight * d[k];
                 }
             }
-            *vertex = posed;
+            let n = real.iter().map(|v| v*v).sum::<f64>().sqrt();
+            if n <= 1e-12 || !n.is_finite() { return Err("degenerate dual quaternion"); }
+            real = real.map(|v| v/n);
+            dual = dual.map(|v| v/n);
+            let dot = real.iter().zip(dual.iter()).map(|(a,b)| a*b).sum::<f64>();
+            for k in 0..4 { dual[k] -= dot * real[k]; }
+            let t = multiply(dual, [-real[0],-real[1],-real[2],real[3]]);
+            *vertex = add(rotate(real, rest), [2.0*t[0],2.0*t[1],2.0*t[2]]);
         }
         Ok(result)
     }
@@ -132,13 +133,61 @@ pub fn nearest_four_weights(
     positions: &[[f64; 3]],
 ) -> Result<Vec<VertexWeights>, &'static str> {
     rig.validate()?;
+    let regions: Vec<_> = positions.iter().map(|&v| anatomical_region(rig,v)).collect();
+    regional_weights(rig, positions, &regions)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingRegion { Unrestricted, Torso, ArmLeft, ArmRight, LegLeft, LegRight }
+
+fn anatomical_region(rig: &Rig, v: [f64;3]) -> BindingRegion {
+    use BindingRegion::*;
+    let (Some(hip),Some(shoulder),Some(pelvis)) = (rig.joint_index("hip_L"),rig.joint_index("shoulder_L"),rig.joint_index("pelvis")) else { return Unrestricted; };
+    let hip = rig.joints[hip].position;
+    let shoulder = rig.joints[shoulder].position;
+    let pelvis = rig.joints[pelvis].position;
+    if v[1] < (hip[1]+pelvis[1])*0.5 {
+        if v[0] >= pelvis[0] { LegLeft } else { LegRight }
+    } else if (v[0]-pelvis[0]).abs() > (shoulder[0]-pelvis[0]).abs()*0.8 && v[1] >= pelvis[1]+0.55*(shoulder[1]-pelvis[1]) && v[1] <= shoulder[1]+0.25*(shoulder[1]-pelvis[1]) {
+        if v[0] >= pelvis[0] { ArmLeft } else { ArmRight }
+    } else { Torso }
+}
+
+fn region_allows(rig: &Rig, mut index: usize, region: BindingRegion) -> bool {
+    use BindingRegion::*;
+    if region == Unrestricted { return true; }
+    let mut limb = Torso;
+    loop {
+        let j = &rig.joints[index];
+        match j.name {
+            "hip_L" => { limb=LegLeft; break; },
+            "hip_R" => { limb=LegRight; break; },
+            "clavicle_L" => { limb=ArmLeft; break; },
+            "clavicle_R" => { limb=ArmRight; break; },
+            _ => {}
+        }
+        match j.parent { Some(p) if p < index => index=p, _=>break }
+    }
+    limb == region || limb == Torso
+}
+
+pub fn rigid_weights(rig: &Rig, joint: usize, count: usize) -> Result<Vec<VertexWeights>, &'static str> {
+    rig.validate()?;
+    if joint >= rig.joints.len() { return Err("joint index outside rig"); }
+    Ok(vec![VertexWeights { joints: [joint as u16,0,0,0], weights: [1.,0.,0.,0.] }; count])
+}
+
+pub fn regional_weights(rig: &Rig, positions: &[[f64; 3]], regions: &[BindingRegion]) -> Result<Vec<VertexWeights>, &'static str> {
+    rig.validate()?;
+    if positions.len()!=regions.len() { return Err("one region required per vertex"); }
     let mut result = Vec::with_capacity(positions.len());
-    for &vertex in positions {
+    for (&vertex, &region) in positions.iter().zip(regions) {
         if vertex.iter().any(|v| !v.is_finite()) {
             return Err("non-finite vertex position");
         }
         let mut closest = [(f64::INFINITY, 0usize); 4];
         for (index, joint) in rig.joints.iter().enumerate() {
+            if !region_allows(rig, index, region) { continue; }
             let diff = subtract(vertex, joint.position);
             let d2 = diff.iter().map(|v| v * v).sum::<f64>();
             for slot in 0..4 {
@@ -165,6 +214,7 @@ pub fn nearest_four_weights(
                     sum += weights[slot];
                 }
             }
+            if !sum.is_finite() || sum <= 0.0 { return Err("no finite binding candidates"); }
             for weight in &mut weights {
                 *weight /= sum;
             }
