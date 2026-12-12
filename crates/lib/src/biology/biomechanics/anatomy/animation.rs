@@ -134,10 +134,10 @@ pub fn walking_clip(rig: &Rig, speed_m_s: f64) -> Result<AnimationClip, &'static
     if !length.is_finite() || length <= 1e-6 { return Err("invalid leg length"); }
     let froude=super::super::gait::froude_number(speed_m_s,length);
     if froude > 0.5 { return Err("speed outside walking model"); }
-    let stride=super::super::gait::stride_length_walking(length,froude);
-    let duration=stride/speed_m_s;
+    let step_length=super::super::gait::stride_length_walking(length,froude);
+    let duration=2.0*step_length/speed_m_s;
     if !duration.is_finite() || duration <= 0.0 { return Err("invalid gait duration"); }
-    let amplitude=(0.5*stride/length).clamp(0.,0.95).asin().to_degrees();
+    let amplitude=(0.5*step_length/length).clamp(0.,0.95).asin().to_degrees();
     let mut tracks=Vec::new();
     for (side,phase,sign) in [("L",0.0,1.0),("R",0.5,-1.0)] {
         for (part,axis) in [("hip",[1.,0.,0.]),("knee",[1.,0.,0.]),("ankle",[1.,0.,0.]),("shoulder",[0.,1.,0.]),("shoulder",[0.,0.,1.]),("elbow",[0.,1.,0.])] {

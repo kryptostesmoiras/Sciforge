@@ -87,7 +87,7 @@ mod tests {
     fn rest_volume_and_gait() {
         let r=rig::standard_humanoid();
         let clip=animation::walking_clip(&r,1.3).unwrap();
-        assert!(clip.duration>0. && clip.duration.is_finite());
+        assert!((0.9..=1.3).contains(&clip.duration));
         for i in 0..=100 {
             let pose=clip.sample_clamped(&r,clip.duration*i as f64/100.);
             let q=pose.local_rotations[18];
